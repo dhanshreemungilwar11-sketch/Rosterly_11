@@ -1,0 +1,91 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ------------------------------------------------------------------
+   Rosterly design tokens
+   Navy/charcoal foundation, one interactive accent, semantic status colours.
+------------------------------------------------------------------- */
+@theme {
+  --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: #0a0e15;
+  --color-surface: #0f141e;
+  --color-surface-2: #141a26;
+  --color-surface-3: #1a2130;
+  --color-line: #1e2635;
+  --color-line-strong: #2a3446;
+  --color-ink: #e7ebf3;
+  --color-ink-2: #b4bccb;
+  --color-muted: #8590a4;
+  --color-subtle: #5d677a;
+
+  --color-accent: #6e7bff;
+  --color-accent-strong: #8590ff;
+  --color-accent-soft: rgb(110 123 255 / 0.14);
+
+  --color-ok: #34d399;
+  --color-ok-soft: rgb(52 211 153 / 0.13);
+  --color-warn: #f5b544;
+  --color-warn-soft: rgb(245 181 68 / 0.13);
+  --color-bad: #f0616d;
+  --color-bad-soft: rgb(240 97 109 / 0.14);
+  --color-holiday: #b07cf5;
+  --color-holiday-soft: rgb(176 124 245 / 0.15);
+  --color-pending: #5aa9f8;
+  --color-pending-soft: rgb(90 169 248 / 0.14);
+  --color-off: #4b5466;
+  --color-off-soft: rgb(120 132 155 / 0.12);
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+
+  --shadow-card: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 1px 2px rgb(0 0 0 / 0.35);
+  --shadow-pop: 0 12px 32px -8px rgb(0 0 0 / 0.6), 0 0 0 1px rgb(255 255 255 / 0.05);
+
+  --animate-fade-in: fade-in 160ms ease-out;
+  --animate-pop-in: pop-in 160ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  --animate-slide-in: slide-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-shimmer: shimmer 1.4s linear infinite;
+
+  @keyframes fade-in { from { opacity: 0 } to { opacity: 1 } }
+  @keyframes pop-in { from { opacity: 0; transform: translateY(4px) scale(0.985) } to { opacity: 1; transform: none } }
+  @keyframes slide-in { from { opacity: 0; transform: translateX(16px) } to { opacity: 1; transform: none } }
+  @keyframes shimmer { from { background-position: -400px 0 } to { background-position: 400px 0 } }
+}
+
+@layer base {
+  html, body, #root { height: 100%; }
+  body {
+    @apply bg-canvas text-ink font-sans antialiased;
+    font-size: 13.5px;
+    font-feature-settings: "ss01", "cv11";
+  }
+  ::selection { background: rgb(110 123 255 / 0.35); }
+  * { scrollbar-width: thin; scrollbar-color: #2a3446 transparent; }
+  *::-webkit-scrollbar { width: 10px; height: 10px; }
+  *::-webkit-scrollbar-thumb { background: #232c3d; border-radius: 10px; border: 2px solid transparent; background-clip: padding-box; }
+  *::-webkit-scrollbar-thumb:hover { background: #2f3a50; background-clip: padding-box; border: 2px solid transparent; }
+  input, select, textarea, button { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; border-radius: 4px; }
+}
+
+@layer components {
+  .num { font-variant-numeric: tabular-nums; }
+  .card { @apply bg-surface border border-line rounded-md min-w-0; box-shadow: var(--shadow-card); }
+  .label { @apply text-[11px] font-medium uppercase tracking-[0.06em] text-subtle; }
+  .skeleton {
+    background: linear-gradient(90deg, #151b27 0px, #1c2433 120px, #151b27 240px);
+    background-size: 800px 100%;
+    @apply animate-shimmer rounded-sm;
+  }
+  .field {
+    @apply h-8 w-full rounded-sm border border-line-strong bg-surface-2 px-2.5 text-[13px] text-ink placeholder:text-subtle outline-none transition-colors;
+  }
+  .field:hover { @apply border-[#36425a]; }
+  .field:focus { @apply border-accent; box-shadow: 0 0 0 3px rgb(110 123 255 / 0.18); }
+  .field[aria-invalid="true"] { @apply border-bad; }
+}

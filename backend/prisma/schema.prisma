@@ -1,0 +1,577 @@
+// Rosterly — relational schema for MySQL 8 (also runs on MariaDB 10.6+).
+//
+// Modelled on the frontend workspace (src/data, src/store/AppStore.jsx):
+//   Pod ──< Employee ──< Assignment >── BrandProcess >── Brand >── Pod
+//   Process ──< BrandProcess, Process ──< EmployeeSkill >── Employee
+//   OperatingCalendar / Shift are referenced by processes, brand-processes and employees.
+//   A Roster (one per month) stores only decisions: weekly offs, covers, overrides and
+//   acknowledgements. Every employee-day status is derived by the engine in src/services.
+//
+// Ids are the frontend's own string ids ("emp-05", "bp-urn-cs", "pod-alpha", …) so the
+// seed keeps existing references and the REST contract can upsert by id.
+// Calendar dates are DATE columns; instants (generatedAt, activity time, …) are DATETIME(3).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+// ------------------------------------------------------------------ enums
+
+enum UserRole {
+  ADMIN
+  MANAGER
+  EMPLOYEE
+}
+
+enum RecordStatus {
+  active
+  inactive
+}
+
+enum HolidayPolicy {
+  work
+  off
+}
+
+enum LeaveType {
+  planned
+  sick
+  compoff
+  unplanned
+}
+
+enum LeaveStatus {
+  pending
+  approved
+  rejected
+  cancelled
+}
+
+enum RosterStatus {
+  not_generated
+  draft
+  validated
+  published
+}
+
+enum CoverSource {
+  auto
+  manual
+}
+
+enum OverrideValue {
+  WORK
+  WO
+}
+
+enum NotificationAudience {
+  ALL
+  MANAGERS
+}
+
+// ------------------------------------------------------------------ identity
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String
+  passwordHash String
+  role         UserRole  @default(EMPLOYEE)
+  active       Boolean   @default(true)
+  /// Linked employee record (required for EMPLOYEE accounts, optional for staff accounts).
+  employeeId   String?   @unique
+  /// Per-user UI preferences (settings.user in the workspace: density, defaultView).
+  preferences  Json?
+  /// Incremented on password change to invalidate every token issued before it.
+  tokenVersion Int       @default(0)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  employee            Employee?               @relation(fields: [employeeId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  activities          ActivityLog[]
+  notificationReads   NotificationRead[]
+  notifications       Notification[]          @relation("NotificationRecipient")
+  revokedTokens       RevokedToken[]
+  acknowledgements    RosterAcknowledgement[]
+  rosterRevisions     RosterRevision[]
+  decidedLeaves       LeaveRequest[]          @relation("LeaveDecider")
+
+  @@map("users")
+}
+
+/// Logged-out access tokens (by jti) until they would have expired anyway.
+model RevokedToken {
+  jti       String   @id
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("revoked_tokens")
+}
+
+// ------------------------------------------------------------------ reference data
+
+/// Operating-calendar templates (workspace.calendars): which weekdays a process runs and
+/// whether applicable public holidays are worked.
+model OperatingCalendar {
+  id          String        @id
+  name        String
+  short       String
+  /// Weekday numbers 0 (Sun) … 6 (Sat).
+  days        Json
+  holidays    HolidayPolicy @default(off)
+  description String        @db.Text
+  custom      Boolean       @default(false)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  processes      Process[]
+  brandProcesses BrandProcess[]
+  employees      Employee[]
+
+  @@map("operating_calendars")
+}
+
+model Shift {
+  id        String   @id
+  name      String
+  /// "HH:MM"
+  start     String
+  end       String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  brandProcesses BrandProcess[]
+
+  @@map("shifts")
+}
+
+model Process {
+  id                String       @id
+  code              String       @unique
+  name              String
+  description       String       @db.Text
+  color             String
+  /// % of one person's day a seat usually takes.
+  defaultLoad       Int
+  defaultCalendarId String
+  status            RecordStatus @default(active)
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+
+  defaultCalendar OperatingCalendar @relation(fields: [defaultCalendarId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  brandProcesses  BrandProcess[]
+  skills          EmployeeSkill[]
+  holidayLinks    HolidayProcess[]
+
+  @@index([defaultCalendarId])
+  @@map("processes")
+}
+
+// ------------------------------------------------------------------ organisation
+
+model Pod {
+  id        String   @id
+  name      String
+  code      String   @unique
+  color     String
+  focus     String   @db.Text
+  leadId    String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  lead      Employee?  @relation("PodLead", fields: [leadId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  employees Employee[] @relation("PodMembers")
+  brands    Brand[]
+
+  @@index([leadId])
+  @@map("pods")
+}
+
+model Employee {
+  id                     String       @id
+  code                   String       @unique
+  name                   String
+  email                  String       @unique
+  phone                  String       @default("")
+  location               String       @default("")
+  podId                  String
+  /// Job role: Associate | Senior Associate | Relief Associate | Pod Lead
+  role                   String
+  /// Weekday numbers the employee prefers off (0 = Sunday).
+  preferredOffDays       Json
+  /// % of the day spent on non-queue duties (pod leads supervise).
+  baseLoad               Int          @default(0)
+  /// Calendar id for the days the person can work at all.
+  availabilityCalendarId String
+  /// Weekly offs per week for this person; null = company default.
+  weeklyOffsPerWeek      Int?
+  status                 RecordStatus @default(active)
+  joinDate               DateTime?    @db.Date
+  createdAt              DateTime     @default(now())
+  updatedAt              DateTime     @updatedAt
+
+  pod                  Pod                 @relation("PodMembers", fields: [podId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  availabilityCalendar OperatingCalendar   @relation(fields: [availabilityCalendarId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  leadOf               Pod[]               @relation("PodLead")
+  skills               EmployeeSkill[]
+  assignments          Assignment[]
+  leaves               LeaveRequest[]
+  weeklyOffs           RosterWeeklyOff[]
+  covers               RosterCover[]
+  overrides            RosterOverride[]
+  user                 User?
+
+  @@index([podId])
+  @@index([availabilityCalendarId])
+  @@index([status])
+  @@map("employees")
+}
+
+/// Processes an employee is trained on (backup eligibility).
+model EmployeeSkill {
+  employeeId String
+  processId  String
+  createdAt  DateTime @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  process  Process  @relation(fields: [processId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([employeeId, processId])
+  @@index([processId])
+  @@map("employee_skills")
+}
+
+model Brand {
+  id             String       @id
+  code           String       @unique
+  name           String
+  podId          String
+  industry       String       @default("")
+  tier           String       @default("Starter")
+  status         RecordStatus @default(active)
+  since          DateTime?    @db.Date
+  accountManager String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  pod            Pod            @relation(fields: [podId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  brandProcesses BrandProcess[]
+  holidayLinks   HolidayBrand[]
+
+  @@index([podId])
+  @@map("brands")
+}
+
+/// One brand's instance of one process — the unit that needs coverage.
+model BrandProcess {
+  id         String   @id
+  brandId    String
+  processId  String
+  calendarId String
+  shiftId    String
+  minStaff   Int      @default(1)
+  /// Weekday minimum overrides, e.g. { "1": 2 } = two people on Mondays.
+  dayMins    Json
+  /// % of one person's day one seat takes.
+  load       Int
+  active     Boolean  @default(true)
+  notes      String   @db.Text
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  brand       Brand             @relation(fields: [brandId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  process     Process           @relation(fields: [processId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  calendar    OperatingCalendar @relation(fields: [calendarId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  shift       Shift             @relation(fields: [shiftId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  assignments Assignment[]
+  covers      RosterCover[]
+
+  @@unique([brandId, processId])
+  @@index([processId])
+  @@index([calendarId])
+  @@index([shiftId])
+  @@map("brand_processes")
+}
+
+/// Employee ↔ BrandProcess. allocation null = the brand-process seat load.
+model Assignment {
+  id         String   @id
+  employeeId String
+  bpId       String
+  allocation Int?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  employee     Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  brandProcess BrandProcess @relation(fields: [bpId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([employeeId, bpId])
+  @@index([bpId])
+  @@map("assignments")
+}
+
+// ------------------------------------------------------------------ calendar events
+
+/// A holiday with no brand / process links applies to every brand / process.
+model Holiday {
+  id          String   @id
+  name        String
+  date        DateTime @db.Date
+  /// National | Company | Regional | …
+  type        String
+  description String   @db.Text
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  brands    HolidayBrand[]
+  processes HolidayProcess[]
+
+  @@index([date])
+  @@map("holidays")
+}
+
+model HolidayBrand {
+  holidayId String
+  brandId   String
+
+  holiday Holiday @relation(fields: [holidayId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  brand   Brand   @relation(fields: [brandId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([holidayId, brandId])
+  @@index([brandId])
+  @@map("holiday_brands")
+}
+
+model HolidayProcess {
+  holidayId String
+  processId String
+
+  holiday Holiday @relation(fields: [holidayId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  process Process @relation(fields: [processId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([holidayId, processId])
+  @@index([processId])
+  @@map("holiday_processes")
+}
+
+model LeaveRequest {
+  id              String      @id
+  employeeId      String
+  type            LeaveType
+  startDate       DateTime    @db.Date
+  endDate         DateTime    @db.Date
+  status          LeaveStatus @default(pending)
+  reason          String      @db.Text
+  note            String      @db.Text
+  requestedAt     DateTime    @db.Date
+  decidedAt       DateTime?   @db.Date
+  /// Display name of whoever decided (kept even if the user account is removed).
+  decidedBy       String?
+  decidedByUserId String?
+  /// approve | cover | replan — how the approval treated the roster.
+  approvalMode    String?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  employee  Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  decidedByUser User? @relation("LeaveDecider", fields: [decidedByUserId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([employeeId, startDate])
+  @@index([status])
+  @@index([decidedByUserId])
+  @@map("leave_requests")
+}
+
+// ------------------------------------------------------------------ rosters
+
+model Roster {
+  id                  String       @id @default(cuid())
+  /// "YYYY-MM"
+  month               String       @unique
+  status              RosterStatus @default(draft)
+  version             Int          @default(0)
+  generatedAt         DateTime?
+  validatedAt         DateTime?
+  publishedAt         DateTime?
+  changesSincePublish Int          @default(0)
+  /// Summary of the last validation run (counts + coverage rate).
+  lastValidation      Json?
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  weeklyOffs      RosterWeeklyOff[]
+  covers          RosterCover[]
+  overrides       RosterOverride[]
+  acknowledgements RosterAcknowledgement[]
+  revisions       RosterRevision[]
+
+  @@map("rosters")
+}
+
+model RosterWeeklyOff {
+  id         String   @id @default(cuid())
+  rosterId   String
+  employeeId String
+  date       DateTime @db.Date
+
+  roster   Roster   @relation(fields: [rosterId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([rosterId, employeeId, date])
+  @@index([employeeId, date])
+  @@map("roster_weekly_offs")
+}
+
+/// Backup cover: an employee temporarily staffs a brand-process on one date.
+model RosterCover {
+  id         String      @id
+  rosterId   String
+  employeeId String
+  bpId       String
+  date       DateTime    @db.Date
+  source     CoverSource @default(manual)
+  note       String      @default("")
+  createdAt  DateTime    @default(now())
+
+  roster       Roster       @relation(fields: [rosterId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  employee     Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  brandProcess BrandProcess @relation(fields: [bpId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([rosterId, date])
+  @@index([employeeId, date])
+  @@index([bpId, date])
+  @@map("roster_covers")
+}
+
+/// Manual status edit for one employee-day (WORK or WO).
+model RosterOverride {
+  id         String        @id @default(cuid())
+  rosterId   String
+  employeeId String
+  date       DateTime      @db.Date
+  value      OverrideValue
+
+  roster   Roster   @relation(fields: [rosterId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([rosterId, employeeId, date])
+  @@index([employeeId, date])
+  @@map("roster_overrides")
+}
+
+/// A conflict accepted with a reason (unblocks publishing, stays visible).
+model RosterAcknowledgement {
+  id          String   @id @default(cuid())
+  rosterId    String
+  conflictKey String
+  note        String   @db.Text
+  at          DateTime
+  userId      String?
+
+  roster Roster @relation(fields: [rosterId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user   User?  @relation(fields: [userId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@unique([rosterId, conflictKey])
+  @@index([userId])
+  @@map("roster_acknowledgements")
+}
+
+/// Every saved state of a roster: version history and post-publish change tracking.
+model RosterRevision {
+  id        String       @id @default(cuid())
+  rosterId  String
+  revision  Int
+  version   Int
+  status    RosterStatus
+  /// generate | validate | publish | edit | leave | repair | …
+  action    String
+  summary   String       @db.Text
+  /// Full decision set at this revision (weeklyOffs, covers, overrides, acknowledged).
+  snapshot  Json
+  userId    String?
+  createdAt DateTime     @default(now())
+
+  roster Roster @relation(fields: [rosterId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user   User?  @relation(fields: [userId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@unique([rosterId, revision])
+  @@index([userId])
+  @@map("roster_revisions")
+}
+
+// ------------------------------------------------------------------ communication & audit
+
+model Notification {
+  id              String               @id
+  at              DateTime
+  text            String               @db.Text
+  link            String               @default("/")
+  audience        NotificationAudience @default(ALL)
+  /// Set for a personal notification; null = everyone in the audience.
+  recipientUserId String?
+  createdAt       DateTime             @default(now())
+
+  recipient User?              @relation("NotificationRecipient", fields: [recipientUserId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  reads     NotificationRead[]
+
+  @@index([at])
+  @@index([recipientUserId])
+  @@map("notifications")
+}
+
+/// Read state is per user, so one person marking a broadcast read doesn't hide it for others.
+model NotificationRead {
+  notificationId String
+  userId         String
+  readAt         DateTime @default(now())
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([notificationId, userId])
+  @@index([userId])
+  @@map("notification_reads")
+}
+
+model ActivityLog {
+  id        String   @id
+  at        DateTime
+  /// leave | roster | validate | resolve | assign | rule | settings | employees | …
+  type      String
+  text      String   @db.Text
+  link      String?
+  /// Entity the entry is about, when known (e.g. "employees" / "emp-05").
+  entity    String?
+  entityId  String?
+  meta      Json?
+  userId    String?
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([at])
+  @@index([type])
+  @@index([userId])
+  @@map("activity_logs")
+}
+
+/// Organisation-wide settings sections: company | scheduling | notifications.
+model AppSetting {
+  key         String   @id
+  value       Json
+  updatedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("app_settings")
+}
